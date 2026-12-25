@@ -280,3 +280,21 @@ def upgrade_package(python_executable: Path | str, package_name: str) -> str:
     if result.returncode != 0:
         raise RuntimeError(result.combined_output or f"Failed to upgrade {package_name}")
     return result.combined_output
+
+
+def upgrade_packages(python_executable: Path | str, package_names: list[str]) -> str:
+    if not package_names:
+        return ""
+    python_exe = _normalize_python_executable(python_executable)
+    result = run_command([
+        str(python_exe),
+        "-m",
+        "pip",
+        "install",
+        "--upgrade",
+        *package_names,
+        "--disable-pip-version-check",
+    ])
+    if result.returncode != 0:
+        raise RuntimeError(result.combined_output or f"Failed to upgrade packages: {', '.join(package_names)}")
+    return result.combined_output

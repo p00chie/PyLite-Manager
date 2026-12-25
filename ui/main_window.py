@@ -8,12 +8,12 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from core.package_manager import (
     get_package_version,
     install_package as pkg_install,
+    list_outdated_packages,
     list_packages,
     stream_package_sizes,
     upgrade_package as pkg_upgrade,
+    upgrade_packages as pkg_upgrade_many,
     uninstall_package as pkg_uninstall,
-    export_requirements as pkg_export,
-    import_requirements as pkg_import,
     export_requirements as pkg_export,
     import_requirements as pkg_import,
 )
@@ -30,8 +30,12 @@ class MainWindow(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("PyLite Manager")
-        self.geometry("1240x780")
-        self.minsize(1080, 680)
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        win_w = min(1540, max(1280, screen_w - 80))
+        win_h = min(840, max(720, screen_h - 100))
+        self.geometry(f"{win_w}x{win_h}")
+        self.minsize(1280, 700)
 
         self.config_data = load_config()
         self.python_versions = []
@@ -110,6 +114,8 @@ class MainWindow(tk.Tk):
             on_export=self.export_requirements,
             on_import=self.import_requirements,
             on_stats=self.show_package_stats,
+            on_check_updates=self.check_outdated_packages,
+            on_update_all=self.upgrade_all_outdated,
         )
 
         self.status_var = tk.StringVar(value="Ready")
@@ -133,7 +139,7 @@ class MainWindow(tk.Tk):
         self.venv_panel.set_python_context_actions(self.open_selected_python_folder)
         self.venv_panel.set_selection_callbacks(self.select_python_version, self.select_venv)
 
-        self.after(0, lambda: paned.sashpos(0, 360))
+        self.after(150, lambda: paned.sashpos(0, 480))
 
     def set_status(self, message: str) -> None:
         self.status_var.set(message)
@@ -612,8 +618,48 @@ class MainWindow(tk.Tk):
     def _after_package_render(self, python_executable: Path, token: int) -> None:
         if token != self._package_load_token:
             return
-        self.package_panel.end_action_progress("Packages loaded.")
+        self.package_panel.end_action_progress("Packages loaded. Checking for updates...")
         self._apply_pending_package_sizes(token)
+        self._check_outdated_async(python_executable, token)
+
+    def check_outdated_packages(self) -> None:
+        python_executable = self._require_selected_python()
+        if python_executable is None:
+            return
+        self._check_outdated_async(python_executable, self._package_load_token)
+
+    def _check_outdated_async(self, python_executable: Path, token: int) -> None:
+        self.package_panel.set_outdated_checking(True)
+        self.set_status("Checking PyPI for outdated packages...")
+
+        def worker():
+            outdated = list_outdated_packages(python_executable)
+            return {pkg.name: pkg.latest for pkg in outdated if pkg.latest}
+
+        def success(outdated_map: dict[str, str]):
+            if token != self._package_load_token:
+                return
+            self.package_panel.set_outdated_checking(False)
+            self.package_panel.update_outdated_versions(outdated_map)
+            count = len(outdated_map)
+            if count > 0:
+                self.set_status(f"Found {count} outdated package(s).")
+            else:
+                self.set_status("All packages are up to date.")
+
+        def error(_exc):
+            if token != self._package_load_token:
+                return
+            self.package_panel.set_outdated_checking(False)
+            self.set_status("Update check failed (offline or pip error).")
+
+        self.run_async(
+            worker,
+            success,
+            error,
+            status_message="Checking PyPI for outdated packages...",
+            completion_message=None,
+        )
 
     def _load_total_size_async(self, python_executable: Path, token: int) -> None:
         target_root = python_executable.parent.parent if python_executable.parent.name.lower() == "scripts" else python_executable.parent
@@ -811,10 +857,12 @@ class MainWindow(tk.Tk):
 
         package_info = self._get_selected_package_info()
         current_version = package_info.version if package_info is not None else ""
+        latest_version = getattr(package_info, "latest", "") if package_info is not None else ""
+        target_desc = latest_version if latest_version else "the latest version"
 
         if not messagebox.askyesno(
             "Upgrade Package",
-            f"Update '{package_name}' from {current_version or 'current version'} to the latest version?",
+            f"Update '{package_name}' from {current_version or 'current version'} to {target_desc}?",
             parent=self,
         ):
             return
@@ -857,6 +905,51 @@ class MainWindow(tk.Tk):
             self.refresh_packages()
 
         self.run_async(worker, success, error)
+
+    def upgrade_all_outdated(self) -> None:
+        python_executable = self._require_selected_python()
+        if python_executable is None:
+            return
+
+        outdated = self.package_panel.get_outdated_packages()
+        if not outdated:
+            messagebox.showinfo("PyLite Manager", "No outdated packages to update.", parent=self)
+            return
+
+        preview_lines = [f"• {name}: {cur} -> {latest}" for name, cur, latest in outdated[:15]]
+        if len(outdated) > 15:
+            preview_lines.append(f"... and {len(outdated) - 15} more")
+        preview = "\n".join(preview_lines)
+
+        if not messagebox.askyesno(
+            "Update All Outdated Packages",
+            f"Update {len(outdated)} outdated package(s)?\n\n{preview}",
+            parent=self,
+        ):
+            return
+
+        package_names = [name for name, _, _ in outdated]
+        self.package_panel.begin_action_progress(f"Updating {len(package_names)} package(s)...")
+
+        def worker():
+            pkg_upgrade_many(python_executable, package_names)
+            return len(package_names)
+
+        def success(count: int):
+            self.package_panel.end_action_progress("Bulk upgrade complete.")
+            messagebox.showinfo(
+                "Update All Complete",
+                f"Successfully upgraded {count} package(s).",
+                parent=self,
+            )
+            self.refresh_packages()
+
+        def error(exc):
+            self.package_panel.end_action_progress("Bulk upgrade failed.")
+            messagebox.showerror("Update All Failed", f"Failed to upgrade packages:\n\n{exc}", parent=self)
+            self.refresh_packages()
+
+        self.run_async(worker, success, error, status_message=f"Updating {len(package_names)} package(s)...", completion_message=None)
 
     def export_requirements(self) -> None:
         python_executable = self._require_selected_python()
